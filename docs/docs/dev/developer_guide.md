@@ -424,6 +424,12 @@ triggers the [docs.yml](https://github.com/neherlab/pangraph/blob/master/.github
 
 4. The push triggers CI which builds and deploys to AWS S3/CloudFront and creates a timestamped git tag
    (`docs-YYYY-MM-DD_HH-MM-SSZ`). Watch for malfunctions in
-   [GitHub Actions](https://github.com/neherlab/pangraph/actions).
+   [GitHub Actions](https://github.com/neherlab/pangraph/actions). The deploy stops before any upload when the build no
+   longer has a file of the live site; list each file that is meant to go in `docs/removed-urls.txt`.
 
 5. Verify the changes are live at [docs.pangraph.org](https://docs.pangraph.org).
+
+Each push of a branch that changes `docs/`, and each pull request from this repository, publishes a preview of the docs
+at `https://<site>.docs.previews.pangraph.org`, where `<site>` is `branch-<branch>`,
+`commit-<first 7 digits of the commit>`, or `pr-<number>`. The summary of the
+[docs-previews.yml](https://github.com/neherlab/pangraph/blob/master/.github/workflows/docs-previews.yml) run links it.
