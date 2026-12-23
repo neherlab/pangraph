@@ -1,43 +1,181 @@
 #!/usr/bin/env bash
-set -euxo pipefail
-shopt -s globstar
-trap "exit" INT
+#
+# Usage: $0 [--preview] <s3 destination> <cache clear path>
+#
+# Upload build/ with a one-year cache for the hashed files in assets/ and a cache clear for every other file.
+# Without --preview, stop before any write when the upload would delete a file that removed-urls.txt does not list.
+#
+# Examples:
+#   $0 s3://bucket/docs.pangraph.org '/*'
+#   $0 --preview s3://bucket/docs.previews.pangraph.org/pr-12 '/pr-12/*'
+#
+set -euo pipefail
+trap "exit 130" INT
 
-: "${AWS_S3_BUCKET:?The environment variable is required}"
-: "${AWS_CLOUDFRONT_DISTRIBUTION_ID:?The environment variable is required}"
+THIS_DIR="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"
 
-export AWS_MAX_ATTEMPTS=10
+BUILD_DIR="${THIS_DIR}/build"
+REMOVED_LIST="${THIS_DIR}/removed-urls.txt"
+VERSIONED_PREFIX="assets/"
+VERSIONED_CACHE="public, max-age=31536000, immutable"
+STABLE_CACHE="public, max-age=0, must-revalidate, s-maxage=31536000"
+# The first release with `aws s3 sync --no-overwrite`.
+MIN_AWS_CLI="2.33.0"
 
-pushd "build" >/dev/null
-{
-  # Upload non-HTML files
-  aws s3 sync \
-    --delete \
-    --only-show-errors \
-    --cache-control "max-age=2592000, public" \
-    --metadata-directive REPLACE \
-    --exclude "*.html" \
-    . "s3://${AWS_S3_BUCKET}/"
-
-  # Remove non-HTML files
-  find . -type f \( ! -iname "*.html" \) -exec rm {} \+
-
-  # Upload extensionless HTML files
-  aws s3 sync \
-    --delete \
-    --only-show-errors \
-    --content-type "text/html" \
-    --cache-control "max-age=0, no-cache, must-revalidate" \
-    --metadata-directive REPLACE \
-    --exclude "*.*" \
-    --include "*.html" \
-    . "s3://${AWS_S3_BUCKET}/"
-
-  # Update Cloudfront cache
-  aws cloudfront create-invalidation \
-    --no-paginate \
-    --distribution-id "${AWS_CLOUDFRONT_DISTRIBUTION_ID}" \
-    --paths "/*" \
-    >/dev/null
+log() {
+  printf '%s\n' "$*" >&2
 }
-popd >/dev/null
+
+fail() {
+  log "Error: $*"
+  exit 1
+}
+
+check_aws_cli() {
+  local version
+  version="$(aws --version 2>&1)"
+  [[ "${version}" =~ ^aws-cli/([0-9.]+) ]] || fail "Cannot read the AWS CLI version from: ${version}"
+  version="${BASH_REMATCH[1]}"
+  if [[ "$(printf '%s\n%s\n' "${MIN_AWS_CLI}" "${version}" | sort -V | head -n 1)" != "${MIN_AWS_CLI}" ]]; then
+    fail "AWS CLI ${version} is older than ${MIN_AWS_CLI}, which this deploy needs for 'aws s3 sync --no-overwrite'"
+  fi
+}
+
+# Print "<key below the destination>\t<ETag>" for each object below the destination.
+list_objects() {
+  local bucket="${1}" prefix="${2}"
+  aws s3api list-objects-v2 \
+    --bucket "${bucket}" \
+    --prefix "${prefix}" \
+    --query 'Contents[].[Key, ETag]' \
+    --output json |
+    jq -r --arg prefix "${prefix}" '(. // [])[] | [(.[0] | ltrimstr($prefix)), (.[1] | gsub("\""; ""))] | @tsv'
+}
+
+main() {
+  show_help() {
+    sed -n '2,${/^#/!q; s/^# \?//p}' "${BASH_SOURCE[0]}" | sed "s|\$0|${0##*/}|g"
+  }
+
+  local preview=false
+  # shfmt:off
+  while (( $# > 0 )); do
+    case "${1}" in
+      -h|--help) show_help; exit 0 ;;
+      --preview) preview=true; shift ;;
+      --) shift; break ;;
+      -*) fail "Unknown option: ${1}" ;;
+      *) break ;;
+    esac
+  done
+  # shfmt:on
+  (($# == 2)) || {
+    show_help >&2
+    exit 1
+  }
+
+  local destination="${1%/}" clear_path="${2}"
+  [[ "${destination}" =~ ^s3://([^/]+)(/(.+))?$ ]] || fail "The destination must be s3://<bucket>[/<folder>], not ${destination}"
+  local bucket="${BASH_REMATCH[1]}" prefix="${BASH_REMATCH[3]:+${BASH_REMATCH[3]}/}"
+  : "${AWS_CLOUDFRONT_DISTRIBUTION_ID:?The environment variable is required}"
+  [[ -f "${BUILD_DIR}/index.html" ]] || fail "No build in ${BUILD_DIR}"
+  check_aws_cli
+
+  # Hashed files keep their name only while their bytes stay the same, so a single-part upload keeps each ETag an MD5.
+  AWS_CONFIG_FILE="$(mktemp)"
+  export AWS_CONFIG_FILE AWS_MAX_ATTEMPTS=10
+  trap 'rm -f -- "${AWS_CONFIG_FILE}"' EXIT
+  printf '[default]\ns3 =\n  multipart_threshold = 5GB\n' >"${AWS_CONFIG_FILE}"
+
+  log "Listing ${destination}/"
+  local listing
+  listing="$(list_objects "${bucket}" "${prefix}")"
+  local -A remote_etags=()
+  local key etag
+  while IFS=$'\t' read -r key etag; do
+    [[ -n "${key}" ]] && remote_etags["${key}"]="${etag}"
+  done <<<"${listing}"
+  log "${#remote_etags[@]} objects"
+
+  local -A local_files=()
+  local file
+  shopt -s globstar dotglob nullglob
+  for file in "${BUILD_DIR}"/**; do
+    [[ -f "${file}" ]] && local_files["${file#"${BUILD_DIR}/"}"]=1
+  done
+
+  local changed=()
+  for key in "${!local_files[@]}"; do
+    [[ "${key}" == "${VERSIONED_PREFIX}"* && -v "remote_etags[${key}]" ]] || continue
+    etag="$(md5sum -- "${BUILD_DIR}/${key}")"
+    [[ "${remote_etags[${key}]}" == "${etag%% *}" ]] || changed+=("${key}")
+  done
+  if ((${#changed[@]} > 0)); then
+    log "These hashed files exist on the host with other bytes:"
+    printf '  %s\n' "${changed[@]}" >&2
+    fail "A file in ${VERSIONED_PREFIX} must keep its bytes under its name"
+  fi
+
+  local stale=()
+  for key in "${!remote_etags[@]}"; do
+    [[ "${key}" != "${VERSIONED_PREFIX}"* && ! -v "local_files[${key}]" ]] && stale+=("${key}")
+  done
+
+  if ! "${preview}" && ((${#stale[@]} > 0)); then
+    local -A listed=()
+    local line
+    while IFS= read -r line || [[ -n "${line}" ]]; do
+      [[ "${line}" =~ ^[[:space:]]*(#|$) ]] || listed["${line}"]=1
+    done <"${REMOVED_LIST}"
+    local unlisted=()
+    for key in "${stale[@]}"; do
+      [[ -v "listed[${key}]" ]] || unlisted+=("${key}")
+    done
+    if ((${#unlisted[@]} > 0)); then
+      log "The build no longer has these files:"
+      printf '  %s\n' "${unlisted[@]}" >&2
+      fail "Add each file that is meant to go to ${REMOVED_LIST##*/}"
+    fi
+  fi
+
+  log "Uploading the new hashed files of ${VERSIONED_PREFIX}"
+  aws s3 sync "${BUILD_DIR}/${VERSIONED_PREFIX}" "${destination}/${VERSIONED_PREFIX}" \
+    --only-show-errors \
+    --no-overwrite \
+    --cache-control "${VERSIONED_CACHE}"
+
+  log "Uploading the other files, the pages last"
+  aws s3 sync "${BUILD_DIR}/" "${destination}/" \
+    --only-show-errors \
+    --exclude "${VERSIONED_PREFIX}*" \
+    --exclude "*.html" \
+    --cache-control "${STABLE_CACHE}"
+  aws s3 sync "${BUILD_DIR}/" "${destination}/" \
+    --only-show-errors \
+    --exclude "*" \
+    --include "*.html" \
+    --exclude "${VERSIONED_PREFIX}*" \
+    --cache-control "${STABLE_CACHE}"
+
+  # Before the clear, so that no visitor brings a removed file back into the cache.
+  for key in "${stale[@]}"; do
+    log "Deleting ${key}"
+    aws s3 rm --only-show-errors "${destination}/${key}"
+  done
+
+  log "Clearing the cache of ${clear_path}"
+  local invalidation
+  invalidation="$(aws cloudfront create-invalidation \
+    --distribution-id "${AWS_CLOUDFRONT_DISTRIBUTION_ID}" \
+    --paths "${clear_path}" \
+    --query 'Invalidation.Id' \
+    --output text)"
+  aws cloudfront wait invalidation-completed \
+    --distribution-id "${AWS_CLOUDFRONT_DISTRIBUTION_ID}" \
+    --id "${invalidation}"
+  log "Done"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+  main "$@"
+fi

@@ -1,0 +1,2 @@
+# Files that the production deploy may delete from docs.pangraph.org, one path per line relative to build/,
+# such as tutorial/old-page/index.html; it stops on any other file that the build no longer has.
