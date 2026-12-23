@@ -70,6 +70,28 @@ const config: Config = {
     mermaid: true,
   },
 
+  plugins: [
+    [
+      '@docusaurus/plugin-client-redirects',
+      {
+        // Tutorial pages renamed in 2025 keep their old URLs.
+        redirects: [
+          { from: '/pypangraph/tutorial1', to: '/pypangraph/t01-load-graph/' },
+          { from: '/pypangraph/tutorial2', to: '/pypangraph/t02-pangenome/' },
+          { from: '/pypangraph/tutorial3', to: '/pypangraph/t03-block-alignments/' },
+          { from: '/pypangraph/tutorial4', to: '/pypangraph/t04-core-synteny/' },
+          { from: '/pypangraph/tutorial5', to: '/pypangraph/t05-dotplot/' },
+          { from: '/tutorial/tutorial_1', to: '/tutorial/t01-building-pangraph/' },
+          { from: '/tutorial/tutorial_2', to: '/tutorial/t02-pangraph-output-file/' },
+          { from: '/tutorial/tutorial_3', to: '/tutorial/t03-exporting-sequences/' },
+          { from: '/tutorial/tutorial_4', to: '/tutorial/t04-graph-projection/' },
+          { from: '/tutorial/tutorial_5', to: '/tutorial/t05-example-plasmid-rearrangements/' },
+          { from: '/tutorial/tutorial_6', to: '/tutorial/t06-example-resistance-gene-neighbourhood/' },
+        ],
+      },
+    ],
+  ],
+
   themes: [
     '@docusaurus/theme-mermaid',
     [
